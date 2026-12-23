@@ -1,0 +1,1140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WordPress to EPUB</title>
+
+<script src="jszip.min.js"></script>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    padding: 30px 16px;
+    background: #f3f4f6;
+    color: #20242b;
+    font-family: system-ui, sans-serif;
+}
+
+main {
+    max-width: 720px;
+    margin: auto;
+    background: white;
+    padding: 30px;
+    border-radius: 14px;
+    box-shadow: 0 5px 25px #0000000c;
+}
+
+h1 { margin-top: 0; }
+
+label {
+    display: block;
+    margin: 18px 0 6px;
+    font-weight: 600;
+}
+
+input, select {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid #d1d5db;
+    border-radius: 7px;
+    font-size: 15px;
+}
+
+input[type=checkbox] {
+    width: auto;
+}
+
+.checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+}
+
+button {
+    margin-top: 24px;
+    width: 100%;
+    padding: 14px;
+    border: 0;
+    border-radius: 8px;
+    background: #2563eb;
+    color: white;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+button:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+
+#status {
+    margin-top: 22px;
+    padding: 14px;
+    background: #f3f4f6;
+    border-radius: 8px;
+    white-space: pre-wrap;
+    line-height: 1.6;
+    max-height: 350px;
+    overflow-y: auto;
+}
+
+progress {
+    width: 100%;
+    height: 12px;
+    margin-top: 15px;
+}
+
+.note {
+    color: #6b7280;
+    font-size: 13px;
+    line-height: 1.6;
+}
+
+.section {
+    margin-top: 25px;
+    padding-top: 15px;
+    border-top: 1px solid #e5e7eb;
+}
+
+.section h2 {
+    font-size: 17px;
+}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>WordPress → EPUB</h1>
+
+<p>Create an ebook from all published content on a WordPress blog.</p>
+
+<div class="section">
+<h2>Book settings</h2>
+
+<label for="endpoint">WordPress API endpoint</label>
+<input id="endpoint"
+value="https://public-api.wordpress.com/wp/v2/sites/sapkowskipl.wordpress.com/posts">
+
+<label for="bookTitle">Book title</label>
+<input id="bookTitle" value="Sapkowski Blog">
+
+<label for="author">Book author</label>
+<input id="author" value="WordPress Blog">
+
+<label for="language">Book language</label>
+<select id="language">
+    <option value="pl" selected>Polish</option>
+    <option value="en">English</option>
+    <option value="de">German</option>
+    <option value="fr">French</option>
+    <option value="other">Other / unspecified</option>
+</select>
+</div>
+
+<div class="section">
+<h2>Download settings</h2>
+
+<label for="delay">Delay between requests (milliseconds)</label>
+<input id="delay" type="number" value="1000" min="250" max="30000">
+
+<label for="perPage">Entries per request</label>
+<select id="perPage">
+    <option value="100" selected>100 (maximum)</option>
+    <option value="50">50</option>
+    <option value="25">25</option>
+    <option value="10">10</option>
+</select>
+</div>
+
+<div class="section">
+<h2>Sorting settings</h2>
+
+<label for="sortMode">Sorting mode</label>
+<select id="sortMode">
+    <option value="date-asc">Date: oldest first</option>
+    <option value="date-desc">Date: newest first</option>
+    <option value="category-asc">Group by category → Date: oldest first</option>
+    <option value="category-desc" selected>Group by category → Date: newest first</option>
+</select>
+
+<label for="categoryOrder">Category order</label>
+<select id="categoryOrder">
+    <option value="asc" selected>Alphabetical (A–Z)</option>
+    <option value="desc">Alphabetical (Z–A)</option>
+</select>
+
+<p class="note">
+When category grouping is enabled, each post appears once,
+under its first assigned category. Posts without a category
+are placed in Uncategorized.
+</p>
+</div>
+
+<div class="section">
+<h2>Table of contents</h2>
+
+<label class="checkbox-label">
+    <input id="tocStart" type="checkbox" checked>
+    Include EPUB navigation table of contents
+</label>
+
+<label class="checkbox-label">
+    <input id="tocEnd" type="checkbox" checked>
+    Add clickable table of contents at the end of the book
+</label>
+</div>
+
+<button id="start" onclick="createEbook()">
+    Download EPUB
+</button>
+
+<progress id="progress" value="0" max="100"></progress>
+
+<div id="status">Ready.</div>
+
+<p class="note">
+All processing happens in your browser. Requests are sequential,
+with a configurable delay. Large blogs may take several minutes.
+</p>
+
+</main>
+
+<script>
+
+const sleep = ms =>
+    new Promise(resolve => setTimeout(resolve, ms));
+
+const status = document.getElementById("status");
+const progress = document.getElementById("progress");
+
+function log(message) {
+    status.textContent += "\n" + message;
+    status.scrollTop = status.scrollHeight;
+}
+
+function escapeXml(value) {
+    return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&apos;");
+}
+
+function stripHtml(html) {
+    const doc = new DOMParser().parseFromString(
+        html || "", "text/html"
+    );
+    return doc.body.textContent.trim();
+}
+
+// Convert HTML into valid XHTML for EPUB.
+function convertToXhtml(html) {
+
+    const parsed = new DOMParser().parseFromString(
+        html || "", "text/html"
+    );
+
+    parsed.querySelectorAll(
+        "script, iframe, form, input, button, object, embed"
+    ).forEach(el => el.remove());
+
+    const xmlDoc = document.implementation.createDocument(
+        "http://www.w3.org/1999/xhtml",
+        "div"
+    );
+
+    const root = xmlDoc.documentElement;
+
+    function copyNode(source, target) {
+
+        for (const child of source.childNodes) {
+
+            if (child.nodeType === Node.TEXT_NODE) {
+                target.appendChild(
+                    xmlDoc.createTextNode(child.nodeValue)
+                );
+                continue;
+            }
+
+            if (child.nodeType !== Node.ELEMENT_NODE) continue;
+
+            const tag = child.localName.toLowerCase();
+
+            const element = xmlDoc.createElementNS(
+                "http://www.w3.org/1999/xhtml",
+                tag
+            );
+
+            for (const attr of child.attributes) {
+
+                const name = attr.name.toLowerCase();
+
+                if (name.startsWith("on")) continue;
+                if (name === "srcdoc") continue;
+
+                element.setAttribute(name, attr.value);
+            }
+
+            if (tag === "a") {
+                const href = element.getAttribute("href") || "";
+                if (/^\s*javascript:/i.test(href)) {
+                    element.removeAttribute("href");
+                }
+            }
+
+            if (tag === "img") {
+                const src = element.getAttribute("src") || "";
+                if (/^\s*javascript:/i.test(src)) {
+                    element.removeAttribute("src");
+                }
+            }
+
+            target.appendChild(element);
+
+            if (![
+                "img", "br", "hr", "meta", "link",
+                "input", "source", "wbr"
+            ].includes(tag)) {
+                copyNode(child, element);
+            }
+        }
+    }
+
+    copyNode(parsed.body, root);
+
+    return new XMLSerializer().serializeToString(root);
+}
+
+// Fetch with retries for rate limits and temporary errors.
+async function fetchWithRetry(url, maxRetries = 5) {
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+
+        try {
+
+            const response = await fetch(url, {
+                method: "GET",
+                headers: {
+                    "Accept": "application/json"
+                }
+            });
+
+            if (response.ok) return response;
+
+            if (
+                response.status !== 429 &&
+                response.status < 500
+            ) {
+                throw new Error(
+                    `HTTP ${response.status}: ${response.statusText}`
+                );
+            }
+
+            if (attempt === maxRetries) {
+                throw new Error(
+                    `Server error after retries: ${response.status}`
+                );
+            }
+
+            const retryAfter = Number(
+                response.headers.get("Retry-After")
+            );
+
+            const wait = Number.isFinite(retryAfter) &&
+                         retryAfter > 0
+                ? Math.min(retryAfter * 1000, 120000)
+                : Math.min(2000 * Math.pow(2, attempt), 30000);
+
+            log(`HTTP ${response.status}. Retrying in ${wait / 1000}s...`);
+
+            await sleep(wait);
+
+        } catch (error) {
+
+            if (
+                error.message.startsWith("HTTP ") ||
+                error.message.startsWith("Server error")
+            ) {
+                throw error;
+            }
+
+            if (attempt === maxRetries) throw error;
+
+            const wait = Math.min(
+                2000 * Math.pow(2, attempt),
+                30000
+            );
+
+            log(`Network error. Retrying in ${wait / 1000}s...`);
+
+            await sleep(wait);
+        }
+    }
+}
+
+// Generic paginated API downloader.
+async function fetchAll(
+    endpoint,
+    perPage,
+    delay,
+    description
+) {
+
+    const results = [];
+
+    let page = 1;
+    let totalPages = null;
+
+    while (true) {
+
+        const url = new URL(endpoint);
+
+        url.searchParams.set("per_page", perPage);
+        url.searchParams.set("page", page);
+
+        log(
+            `Downloading ${description}: page ${page}` +
+            (totalPages ? ` of ${totalPages}` : "")
+        );
+
+        const response = await fetchWithRetry(
+            url.toString()
+        );
+
+        const batch = await response.json();
+
+        if (!Array.isArray(batch)) {
+            throw new Error(
+                `Unexpected ${description} API response.`
+            );
+        }
+
+        if (page === 1) {
+
+            const header = response.headers.get(
+                "X-WP-TotalPages"
+            );
+
+            if (header !== null) {
+                totalPages = Number(header);
+            }
+        }
+
+        results.push(...batch);
+
+        log(
+            `Received ${batch.length}. Total: ${results.length}`
+        );
+
+        if (batch.length === 0) break;
+
+        if (
+            totalPages !== null &&
+            page >= totalPages
+        ) break;
+
+        if (
+            totalPages === null &&
+            batch.length < perPage
+        ) break;
+
+        page++;
+
+        // Sequential requests with a delay.
+        await sleep(delay);
+    }
+
+    return results;
+}
+
+// Download posts.
+async function fetchPosts(
+    endpoint,
+    perPage,
+    delay
+) {
+
+    const url = new URL(endpoint);
+
+    url.searchParams.set(
+        "_fields",
+        "id,date,title,content,excerpt,link,slug,categories"
+    );
+
+    url.searchParams.set("status", "publish");
+    url.searchParams.set("orderby", "date");
+
+    return fetchAll(
+        url.toString(),
+        perPage,
+        delay,
+        "posts"
+    );
+}
+
+// Derive the categories endpoint.
+function getCategoriesEndpoint(endpoint) {
+
+    const url = new URL(endpoint);
+
+    const parts = url.pathname.split("/");
+    const index = parts.lastIndexOf("posts");
+
+    if (index === -1) {
+        throw new Error(
+            "Cannot determine categories endpoint. Use a WordPress posts endpoint."
+        );
+    }
+
+    parts[index] = "categories";
+    url.pathname = parts.join("/");
+
+    url.searchParams.delete("status");
+    url.searchParams.delete("orderby");
+
+    url.searchParams.set(
+        "_fields",
+        "id,name,slug"
+    );
+
+    return url.toString();
+}
+
+// Download all categories.
+async function fetchCategories(
+    endpoint,
+    perPage,
+    delay
+) {
+
+    const categoriesEndpoint =
+        getCategoriesEndpoint(endpoint);
+
+    return fetchAll(
+        categoriesEndpoint,
+        perPage,
+        delay,
+        "categories"
+    );
+}
+
+// Map category IDs to names.
+function assignCategories(posts, categories) {
+
+    const categoryMap = new Map(
+        categories.map(category => [
+            Number(category.id),
+            category.name
+        ])
+    );
+
+    return posts.map(post => {
+
+        const ids = Array.isArray(post.categories)
+            ? post.categories
+            : [];
+
+        const names = ids
+            .map(id => categoryMap.get(Number(id)))
+            .filter(Boolean);
+
+        return {
+            ...post,
+            ebookCategory: names[0] || "Uncategorized"
+        };
+    });
+}
+
+// Sorting implementation.
+function sortPosts(
+    posts,
+    sortMode,
+    categoryOrder
+) {
+
+    const result = [...posts];
+
+    const ascending = sortMode.endsWith("asc");
+
+    function dateCompare(a, b) {
+
+        const da = new Date(a.date || 0).getTime();
+        const db = new Date(b.date || 0).getTime();
+
+        if (da === db) {
+            return Number(a.id) - Number(b.id);
+        }
+
+        return ascending ? da - db : db - da;
+    }
+
+    // Global chronological sorting.
+    if (sortMode.startsWith("date-")) {
+        return result.sort(dateCompare);
+    }
+
+    // Group by category.
+    const groups = new Map();
+
+    for (const post of result) {
+
+        const category =
+            post.ebookCategory || "Uncategorized";
+
+        if (!groups.has(category)) {
+            groups.set(category, []);
+        }
+
+        groups.get(category).push(post);
+    }
+
+    // Sort category names.
+    const categoryNames = [...groups.keys()].sort(
+        (a, b) => a.localeCompare(
+            b,
+            undefined,
+            { sensitivity: "base" }
+        )
+    );
+
+    if (categoryOrder === "desc") {
+        categoryNames.reverse();
+    }
+
+    // Sort dates inside each category.
+    const sorted = [];
+
+    for (const category of categoryNames) {
+
+        const categoryPosts = groups.get(category);
+
+        categoryPosts.sort(dateCompare);
+
+        sorted.push(...categoryPosts);
+    }
+
+    return sorted;
+}
+
+// Build a chapter.
+function makeChapter(post, index) {
+
+    const title =
+        stripHtml(post.title?.rendered) ||
+        `Untitled ${index + 1}`;
+
+    const content = convertToXhtml(
+        post.content?.rendered ||
+        post.excerpt?.rendered ||
+        ""
+    );
+
+    const date = post.date
+        ? post.date.substring(0, 10)
+        : "";
+
+    const category = post.ebookCategory || "";
+
+    const id = `chapter-${index + 1}`;
+
+    const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"
+      xmlns:epub="http://www.idpf.org/2007/ops"
+      lang="pl">
+<head>
+<meta charset="UTF-8"/>
+<title>${escapeXml(title)}</title>
+<link rel="stylesheet"
+      type="text/css"
+      href="../styles/book.css"/>
+</head>
+<body>
+<section epub:type="chapter">
+<h1>${escapeXml(title)}</h1>
+${category
+    ? `<p class="category">${escapeXml(category)}</p>`
+    : ""}
+${date
+    ? `<p class="date">${escapeXml(date)}</p>`
+    : ""}
+${content}
+</section>
+</body>
+</html>`;
+
+    return {
+        id,
+        title,
+        date,
+        category,
+        xhtml
+    };
+}
+
+// End-of-book TOC.
+function makeEndToc(chapters, grouped) {
+
+    let previousCategory = null;
+
+    const items = [];
+
+    for (const chapter of chapters) {
+
+        if (
+            grouped &&
+            chapter.category !== previousCategory
+        ) {
+
+            items.push(`
+<li class="toc-category">
+<strong>${escapeXml(chapter.category)}</strong>
+</li>`);
+
+            previousCategory = chapter.category;
+        }
+
+        items.push(`
+<li class="toc-entry">
+<a href="${chapter.id}.xhtml">
+${escapeXml(chapter.title)}
+</a>
+${chapter.date
+    ? `<span class="toc-date">${escapeXml(chapter.date)}</span>`
+    : ""}
+</li>`);
+    }
+
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"
+      lang="pl">
+<head>
+<meta charset="UTF-8"/>
+<title>Table of Contents</title>
+<link rel="stylesheet"
+      type="text/css"
+      href="../styles/book.css"/>
+</head>
+<body>
+<section>
+<h1>Table of Contents</h1>
+<ol class="end-toc">
+${items.join("\n")}
+</ol>
+</section>
+</body>
+</html>`;
+}
+
+// Main application.
+async function createEbook() {
+
+    const button = document.getElementById("start");
+
+    if (typeof JSZip === "undefined") {
+        alert("Could not load JSZip. Check your internet connection.");
+        return;
+    }
+
+    const endpoint =
+        document.getElementById("endpoint").value.trim();
+
+    const bookTitle =
+        document.getElementById("bookTitle").value.trim();
+
+    const author =
+        document.getElementById("author").value.trim();
+
+    const language =
+        document.getElementById("language").value;
+
+    const delay = Math.max(
+        250,
+        Math.min(
+            30000,
+            Number(document.getElementById("delay").value) || 1000
+        )
+    );
+
+    const perPage = Math.min(
+        100,
+        Math.max(
+            1,
+            Number(document.getElementById("perPage").value) || 100
+        )
+    );
+
+    // Read the visible sorting controls.
+    const sortMode =
+        document.getElementById("sortMode").value;
+
+    const categoryOrder =
+        document.getElementById("categoryOrder").value;
+
+    const includeStartToc =
+        document.getElementById("tocStart").checked;
+
+    const includeEndToc =
+        document.getElementById("tocEnd").checked;
+
+    try {
+
+        const parsedEndpoint = new URL(endpoint);
+
+        if (!["https:", "http:"].includes(parsedEndpoint.protocol)) {
+            throw new Error("Use an HTTP or HTTPS API endpoint.");
+        }
+
+    } catch (error) {
+
+        alert("Invalid endpoint: " + error.message);
+        return;
+    }
+
+    if (!bookTitle) {
+        alert("Please enter a book title.");
+        return;
+    }
+
+    button.disabled = true;
+
+    progress.value = 0;
+    status.textContent = "Starting download...";
+
+    try {
+
+        // STEP 1: Download all posts.
+        const posts = await fetchPosts(
+            endpoint,
+            perPage,
+            delay
+        );
+
+        if (!posts.length) {
+            throw new Error("No entries were found.");
+        }
+
+        log(`\nDownloaded ${posts.length} posts.`);
+
+        let sortedPosts;
+
+        const grouped =
+            sortMode.startsWith("category-");
+
+        // STEP 2: Download categories when needed.
+        if (grouped) {
+
+            log("\nDownloading category information...");
+
+            const categories = await fetchCategories(
+                endpoint,
+                perPage,
+                delay
+            );
+
+            log(
+                `Downloaded ${categories.length} categories.`
+            );
+
+            const categorized = assignCategories(
+                posts,
+                categories
+            );
+
+            sortedPosts = sortPosts(
+                categorized,
+                sortMode,
+                categoryOrder
+            );
+
+        } else {
+
+            sortedPosts = sortPosts(
+                posts,
+                sortMode,
+                categoryOrder
+            );
+        }
+
+        // STEP 3: Create chapters.
+        const chapters = sortedPosts.map(
+            (post, index) => makeChapter(post, index)
+        );
+
+        log(`\nPrepared ${chapters.length} chapters.`);
+
+        // STEP 4: Create EPUB.
+        const zip = new JSZip();
+
+        // Required first, stored uncompressed.
+        zip.file(
+            "mimetype",
+            "application/epub+zip",
+            { compression: "STORE" }
+        );
+
+        zip.file(
+            "META-INF/container.xml",
+            `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0"
+ xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles>
+<rootfile full-path="OEBPS/content.opf"
+ media-type="application/oebps-package+xml"/>
+</rootfiles>
+</container>`
+        );
+
+        // EPUB CSS.
+        zip.file(
+            "OEBPS/styles/book.css",
+            `
+body {
+    font-family: serif;
+    line-height: 1.6;
+    margin: 5%;
+}
+
+h1 {
+    font-size: 1.8em;
+    line-height: 1.25;
+    margin-bottom: 1em;
+}
+
+p {
+    margin: 0.8em 0;
+}
+
+img {
+    max-width: 100%;
+    height: auto;
+}
+
+.date {
+    color: #777;
+    font-size: 0.85em;
+    margin-bottom: 2em;
+}
+
+.category {
+    color: #777;
+    font-size: 0.9em;
+    font-style: italic;
+}
+
+a {
+    color: inherit;
+}
+
+blockquote {
+    margin-left: 1.5em;
+    font-style: italic;
+}
+
+.end-toc {
+    padding-left: 1.5em;
+}
+
+.end-toc li {
+    margin: 0.7em 0;
+}
+
+.toc-category {
+    list-style: none;
+    margin-top: 1.8em !important;
+    margin-bottom: 0.5em !important;
+    margin-left: -1.5em;
+    font-size: 1.2em;
+}
+
+.toc-date {
+    color: #888;
+    font-size: 0.8em;
+    display: block;
+}
+`
+        );
+
+        const manifest = [];
+        const spine = [];
+        const nav = [];
+
+        // Create chapter files.
+        for (const chapter of chapters) {
+
+            const filename = `${chapter.id}.xhtml`;
+
+            zip.file(
+                `OEBPS/text/${filename}`,
+                chapter.xhtml
+            );
+
+            manifest.push(`
+<item id="${chapter.id}"
+ href="text/${filename}"
+ media-type="application/xhtml+xml"/>`);
+
+            spine.push(`
+<itemref idref="${chapter.id}"/>`);
+
+            nav.push(`
+<li>
+<a href="text/${filename}">
+${escapeXml(chapter.title)}
+</a>
+</li>`);
+        }
+
+        // EPUB navigation TOC.
+        if (includeStartToc) {
+
+            zip.file(
+                "OEBPS/nav.xhtml",
+                `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"
+ xmlns:epub="http://www.idpf.org/2007/ops"
+ lang="${language === "other" ? "en" : language}">
+<head>
+<meta charset="UTF-8"/>
+<title>Contents</title>
+</head>
+<body>
+<nav epub:type="toc" id="toc">
+<h1>Contents</h1>
+<ol>${nav.join("\n")}</ol>
+</nav>
+</body>
+</html>`
+            );
+
+            manifest.push(`
+<item id="nav"
+ href="nav.xhtml"
+ media-type="application/xhtml+xml"
+ properties="nav"/>`);
+        }
+
+        // End-of-book TOC.
+        if (includeEndToc) {
+
+            zip.file(
+                "OEBPS/text/end-toc.xhtml",
+                makeEndToc(chapters, grouped)
+            );
+
+            manifest.push(`
+<item id="end-toc"
+ href="text/end-toc.xhtml"
+ media-type="application/xhtml+xml"/>`);
+
+            spine.push(`
+<itemref idref="end-toc"/>`);
+
+            log("Added final table of contents.");
+        }
+
+        // STEP 5: OPF metadata.
+        const modified = new Date()
+            .toISOString()
+            .replace(/\.\d{3}Z$/, "Z");
+
+        const epubLanguage =
+            language === "other" ? "en" : language;
+
+        zip.file(
+            "OEBPS/content.opf",
+            `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf"
+ version="3.0"
+ unique-identifier="bookid"
+ xml:lang="${escapeXml(epubLanguage)}">
+
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="bookid">wordpress-${Date.now()}</dc:identifier>
+<dc:title>${escapeXml(bookTitle)}</dc:title>
+<dc:creator>${escapeXml(author)}</dc:creator>
+<dc:language>${escapeXml(epubLanguage)}</dc:language>
+<meta property="dcterms:modified">${modified}</meta>
+</metadata>
+
+<manifest>
+<item id="css"
+ href="styles/book.css"
+ media-type="text/css"/>
+${manifest.join("\n")}
+</manifest>
+
+<spine>
+${spine.join("\n")}
+</spine>
+
+</package>`
+        );
+
+        // STEP 6: Generate EPUB.
+        log("\nGenerating EPUB...");
+
+        const blob = await zip.generateAsync({
+            type: "blob",
+            mimeType: "application/epub+zip",
+            compression: "DEFLATE",
+            compressionOptions: {
+                level: 6
+            }
+        }, metadata => {
+            progress.value = metadata.percent;
+        });
+
+        const downloadUrl = URL.createObjectURL(blob);
+
+        const link = document.createElement("a");
+
+        link.href = downloadUrl;
+
+        link.download = bookTitle.replace(
+            /[\\/:*?"<>|]/g,
+            "_"
+        ) + ".epub";
+
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        setTimeout(
+            () => URL.revokeObjectURL(downloadUrl),
+            60000
+        );
+
+        progress.value = 100;
+
+        log("\nSUCCESS!");
+        log(`Book: ${bookTitle}.epub`);
+        log(`Chapters: ${chapters.length}`);
+        log(`Sorting: ${sortMode}`);
+        log(`Category grouping: ${grouped ? "Yes" : "No"}`);
+        log(`Start TOC: ${includeStartToc ? "Yes" : "No"}`);
+        log(`End TOC: ${includeEndToc ? "Yes" : "No"}`);
+        log(`File size: ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
+
+    } catch (error) {
+
+        log("\nERROR: " + error.message);
+        console.error(error);
+
+    } finally {
+
+        button.disabled = false;
+    }
+}
+
+</script>
+</body>
+</html>
